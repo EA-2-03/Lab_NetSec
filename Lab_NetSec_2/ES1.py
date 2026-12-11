@@ -1,58 +1,97 @@
+import subprocess, io, re
+import numpy as np
+import pandas as pd
 
-import pandas as pd, numpy as np, re
-
-cols = ["stream","t","src","syn","ack","ttl","win","mss","wscale","tsval","req"]
-df = pd.read_csv("out.tsv", sep="\t", names=cols, dtype=str, keep_default_na=False, encoding="utf-16")
-df["t"] = df["t"].astype(float)
-cli = df[(df.src == "198.51.100.7") & (df.tsval != "")].copy()
-cli["tsval"] = cli["tsval"].astype(np.int64)
-cli["stream"] = cli["stream"].astype(int)
-
-ANCHOR = 64   # <--tcp.stream del POST /admin/login
-t0 = cli.t.min()
-
-def offset( g, hz):
-    return np.median(g.tsval - hz * (g.t - t0))
-
-a = cli[cli.stream == ANCHOR]
-best = min([100, 250, 1000],
-           key=lambda hz: np.std(a.tsval - hz * (a.t - t0)))
-print("hz stimato:", best)
-
-b_anchor = offset(a, best)
-res = []
-for s, g in cli.groupby("stream"):
-    res.append((s, offset(g, best) - b_anchor, len(g)))
-res = pd.DataFrame(res, columns=["stream", "delta", "n"])
-print(res.sort_values("delta", key=abs).head(40))
+TSHARK = r"path_to_tshark.exe"
+PCAP   = r"path_to_pcap"   
+NAT_IP = "198.51.100.7"
+THRESH = 1000        
 
 
-hz = 1000
-b_anchor = offset(cli[cli.stream == ANCHOR], hz)
-res = pd.DataFrame(
-    [(s, offset(g, hz) - b_anchor, len(g)) for s, g in cli.groupby("stream")],
-    columns=["stream", "delta", "n"])
+def tshark(display_filter, fields):
+    """Esegue tshark e restituisce un DataFrame (tutte le colonne come stringhe)."""
+    cmd = [TSHARK, "-r", PCAP]
+    if display_filter:
+        cmd += ["-Y", display_filter]
+    cmd += ["-T", "fields", "-E", "separator=/t"]
+    for f in fields:
+        cmd += ["-e", f]
+    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
+    if r.returncode != 0:
+        raise SystemExit("Errore tshark:\n" + r.stderr)
+    return pd.read_csv(io.StringIO(r.stdout), sep="\t", names=fields,
+                       dtype=str, keep_default_na=False)
 
-srt = res.sort_values("delta", key=abs).reset_index(drop=True)
-srt["gap"] = srt.delta.abs().diff()
-print(srt.sort_values("gap", ascending=False).head(3))   # il gap più grande = confine
 
-mine = set(res[res.delta.abs() < 1000].stream)   # soglia tra 50 e 318000
-print("stream del PC admin:", len(mine))
+# Ancora: lo stream del POST /admin/login
+a = tshark('http.request.method == "POST" && http.request.uri contains "/admin/login"',
+           ["frame.number", "tcp.stream", "http.request.line"])
+ANCHOR = int(a["tcp.stream"].iloc[0])
+print("Ancora: frame", a["frame.number"].iloc[0], "- stream", ANCHOR)
 
-pieces = {}
-conflict = False
-for _, r in df[(df.req != "") & (df.stream.astype(int).isin(mine))].iterrows():
-    m = re.search(r"X-Trace:\s*(\d)-([0-9a-fA-F]{6})", r.req)
+# TSval di tutti i pacchetti del client che hanno l'opzione timestamp
+ts = tshark(f"ip.src == {NAT_IP} && tcp.options.timestamp.tsval",
+            ["tcp.stream", "frame.time_epoch", "tcp.options.timestamp.tsval"])
+ts.columns = ["stream", "t", "tsval"]
+ts["stream"] = ts.stream.astype(int)
+ts["t"] = ts.t.astype(float)
+ts["tsval"] = ts.tsval.astype(np.int64)
+t0 = ts.t.min()
+print("Stream con TCP timestamps:", ts.stream.nunique())
+
+anchor = ts[ts.stream == ANCHOR]
+assert len(anchor) > 0, "L'ancora non ha TSval: controlla il numero di stream"
+
+cands = [100, 128, 250, 1000, 1024]
+HZ = min(cands, key=lambda hz: np.std(anchor.tsval - hz * (anchor.t - t0)))
+print("hz stimato:", HZ)
+
+offset = lambda g: np.median(g.tsval - HZ * (g.t - t0))
+b0 = offset(anchor)
+res = pd.DataFrame([(s, offset(g) - b0, len(g)) for s, g in ts.groupby("stream")],
+                   columns=["stream", "delta", "n"])
+srt = res.reindex(res.delta.abs().sort_values().index).reset_index(drop=True)
+print(srt.head(30).to_string())         
+
+mine = set(res[res.delta.abs() < THRESH].stream)
+print("Stream del PC admin:", len(mine), sorted(mine))
+
+# Pezzi X-Trace degli stream del cluster
+req = tshark("http.request", ["tcp.stream", "http.request.line"])
+req["stream"] = req["tcp.stream"].astype(int)
+pieces, conflicts = {}, []
+for _, r in req[req.stream.isin(mine)].iterrows():
+    m = re.search(r"X-Trace:\s*(\d)-([0-9a-fA-F]{6})", r["http.request.line"])
     if m:
         n, h = int(m.group(1)), m.group(2).lower()
         if n in pieces and pieces[n] != h:
-            conflict = True
-            print("CONFLITTO su n =", n, pieces[n], h)
+            conflicts.append((n, pieces[n], h))
         pieces[n] = h
 
-print(sorted(pieces.items()))
-print("conflitti:", conflict)
+print("Pezzi:", sorted(pieces.items()))
+print("Conflitti:", conflicts)
 token = "".join(pieces[n] for n in sorted(pieces))
 print(len(token), token)
 print(f"netsec{{{token}}}")
+
+# Controlli incrociati (opzionali)
+syn = tshark(f"ip.src == {NAT_IP} && tcp.flags.syn == 1 && tcp.flags.ack == 0",
+             ["tcp.stream", "ip.ttl", "tcp.window_size_value", "tcp.options.mss_val",
+              "tcp.options.wscale.shift", "tcp.option_kind"])
+syn["stream"] = syn["tcp.stream"].astype(int)
+syn["sig"] = syn[["ip.ttl", "tcp.window_size_value", "tcp.options.mss_val",
+                  "tcp.options.wscale.shift", "tcp.option_kind"]].agg("|".join, axis=1)
+anchor_sig = syn[syn.stream == ANCHOR].sig.iloc[0]
+same = syn[syn.sig == anchor_sig]
+print("\nFirma SYN dell'ancora:", anchor_sig)
+print("SYN con la stessa firma:", len(same),
+      "| di cui nel cluster:", same.stream.isin(mine).sum())
+
+rtt = tshark(f"ip.src == {NAT_IP} && tcp.analysis.ack_rtt",
+             ["tcp.stream", "tcp.analysis.ack_rtt"])
+rtt = rtt[rtt["tcp.analysis.ack_rtt"] != ""]
+rtt["stream"] = rtt["tcp.stream"].astype(int)
+rtt["ms"] = rtt["tcp.analysis.ack_rtt"].astype(float) * 1000
+med = rtt.groupby("stream").ms.median()
+print("RTT mediana cluster (ms): %.1f" % med[med.index.isin(mine)].median())
+print("RTT mediana resto   (ms): %.1f" % med[~med.index.isin(mine)].median())
