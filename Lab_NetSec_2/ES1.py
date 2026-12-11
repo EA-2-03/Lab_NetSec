@@ -8,7 +8,7 @@ cli = df[(df.src == "198.51.100.7") & (df.tsval != "")].copy()
 cli["tsval"] = cli["tsval"].astype(np.int64)
 cli["stream"] = cli["stream"].astype(int)
 
-ANCHOR = 64   # <-- metti qui il tcp.stream del POST /admin/login
+ANCHOR = 64   # <--tcp.stream del POST /admin/login
 t0 = cli.t.min()
 
 def offset( g, hz):
